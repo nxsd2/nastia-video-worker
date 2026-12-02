@@ -1,5 +1,15 @@
-# Старт воркера полигона видео: модели из кэша моделей RunPod (HF-репо nexside/nastia-video)
-# → папки ComfyUI. Два способа запуска:
+# Старт видео-воркера: модели из кэша моделей RunPod → папки ComfyUI.
+# * репо — из настройки шаблона NASTIA_MODELS_REPO («владелец/имя» или «имя»): полигон —
+#   полный репо видео (по умолчанию `vxreswqew1`), люди — тонкий (этап 1 «видео на боевой»,
+#   2 дек). Снимок ищется по ИМЕНИ репо без владельца, как у фото: аккаунт HF уже
+#   переименовывали (nexside → gloriansomber), а до 2 дек путь был жёстким
+#   (`models--nexside--nastia-video`) — после переименования репо машина не нашла бы ни
+#   одной модели;
+# * пути — переменными (NASTIA_HF_HUB, NASTIA_COMFY_MODELS, NASTIA_START) только ради теста
+#   backend/tests/test_video_worker_start.py; в образе — прежние;
+# * метка старта контейнера NASTIA_T0 — до любых действий (фазы старта — в nastia_start.sh,
+#   паспорт задачи №1 — в обработчике).
+# Два способа запуска:
 # * свой образ ghcr.io/nexsidee/nastia-video-worker (infra/runpod/video/Dockerfile) — CMD
 #   образа `bash /nastia/worker_start.sh` (dockerArgs шаблона — пусто);
 # * стоковый runpod/worker-comfyui:5.10.0-base-cuda12.8.1 — этот текст целиком в
@@ -21,17 +31,21 @@
 #   16–22 с — компиляция в кэш CUDA; дальше 0,3 с);
 # − имена файлов моделей в журнал воркера не печатаются (LoRA и модели — содержимое
 #   владельца): только число файлов в каждой папке.
-REPO_CACHE=/runpod-volume/huggingface-cache/hub/models--nexside--nastia-video
-SNAP=$(ls -dt "$REPO_CACHE"/snapshots/*/ 2>/dev/null | head -1)
-echo "video: snapshot=$(basename "${SNAP:-НЕТ}")"
-if [ -z "$SNAP" ]; then ls -la /runpod-volume /runpod-volume/huggingface-cache/hub 2>&1 | head -20; fi
+if [ -n "${EPOCHREALTIME:-}" ]; then export NASTIA_T0="${EPOCHREALTIME/,/.}"; else NASTIA_T0="$(date +%s)"; export NASTIA_T0; fi
+HUB=${NASTIA_HF_HUB:-/runpod-volume/huggingface-cache/hub}
+MODELS=${NASTIA_COMFY_MODELS:-/comfyui/models}
+REPO_NAME=${NASTIA_MODELS_REPO:-vxreswqew1}
+REPO_NAME=${REPO_NAME##*/}
+SNAP=$(ls -dt "$HUB"/models--*--"$REPO_NAME"/snapshots/*/ 2>/dev/null | head -1)
+echo "video: repo=$REPO_NAME snapshot=$(basename "${SNAP:-НЕТ}")"
+if [ -z "$SNAP" ]; then ls -la "$HUB" 2>&1 | head -20; fi
 for d in diffusion_models checkpoints loras text_encoders vae clip_vision audio_encoders upscale_models latent_upscale_models model_patches; do
-  mkdir -p /comfyui/models/$d
+  mkdir -p "$MODELS/$d"
   n=0
   if [ -n "$SNAP" ] && [ -d "$SNAP$d" ]; then
     for f in "$SNAP$d"/*; do
       [ -e "$f" ] || continue
-      ln -sf "$f" /comfyui/models/$d/ && n=$((n + 1))
+      ln -sf "$f" "$MODELS/$d/" && n=$((n + 1))
     done
   fi
   echo "video: $d — файлов: $n"
@@ -106,4 +120,7 @@ if [ -d /comfyui/custom_nodes/Nvidia_RTX_Nodes_ComfyUI ]; then
   rtx_vfx && rtx_ngx \
     && { timeout 180 "$PY" /nastia/rtx_warmup.py & }
 fi
-exec /start.sh
+# Быстрый старт (как у фото, 1 дек): проверка карты параллельно со стартом ComfyUI, чтение
+# моделей в память машины (NASTIA_PREFETCH=1), метки фаз. Откат без пересборки: в шаблоне
+# NASTIA_START=/start.sh (стоковый старт).
+exec "${NASTIA_START:-/nastia/nastia_start.sh}"

@@ -24,6 +24,12 @@ for f in rife47 rife49; do
   [ -s "/comfyui/custom_nodes/nastia_video_nodes/fill/nodes/cache/rife_models/$f.pth" ] || { echo "build_check: нет весов $f"; failed=1; }
 done
 [ -d /comfyui/custom_nodes/Nvidia_RTX_Nodes_ComfyUI ] || { echo "build_check: нет узлов RTX"; failed=1; }
+# Этап 1 «видео на боевой» (2 дек): быстрый старт и время по узлам.
+[ -x /nastia/nastia_start.sh ] || { echo "build_check: нет быстрого старта /nastia/nastia_start.sh"; failed=1; }
+for f in timings.py timings_hook.py; do
+  [ -s "/comfyui/custom_nodes/nastia_video_nodes/$f" ] || { echo "build_check: нет nastia_video_nodes/$f"; failed=1; }
+done
+grep -q nastia_timings /handler.py || { echo "build_check: обработчик без времени (nastia_timings)"; failed=1; }
 if [ $failed -ne 0 ]; then
   grep -iE "error|traceback|cannot import|No module" "$log" | head -40
   exit 1

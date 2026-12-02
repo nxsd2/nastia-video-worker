@@ -24,3 +24,12 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "FastFilmGrain": "Fast Film Grain",
 }
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
+
+# Время по узлам и загрузкам моделей для ответа задачи (2 дек, `timings_hook.py`). Узлы выше
+# важнее времени: любой сбой здесь их загрузку не роняет.
+try:
+    from . import timings_hook
+
+    timings_hook.install()
+except Exception:  # noqa: BLE001
+    pass

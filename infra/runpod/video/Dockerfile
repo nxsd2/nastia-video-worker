@@ -87,7 +87,13 @@ RUN uv pip install --python /opt/venv/bin/python \
     && rm -rf /root/.cache/uv
 
 COPY nastia_video_nodes/ /comfyui/custom_nodes/nastia_video_nodes/
-COPY worker_start.sh rtx_warmup.py build_check.sh /nastia/
+COPY worker_start.sh nastia_start.sh rtx_warmup.py build_check.sh /nastia/
+# Быстрый старт (2 дек, как у фото с 1 дек — файл байт в байт): свой старт вместо стокового
+# /start.sh (проверка карты параллельно с ComfyUI, префетч моделей, метки фаз); режим
+# ComfyUI-Manager «offline» — один раз здесь, а не на каждом холодном старте (оплачиваемом).
+# Стоковый /start.sh остаётся — откат: NASTIA_START=/start.sh.
+RUN chmod +x /nastia/nastia_start.sh \
+    && (comfy-manager-set-mode offline || echo "ComfyUI-Manager: режим offline не выставлен (нет команды) — не страшно")
 
 # Обработчик (9 ноя): стоковый handler.py → модуль comfy_stock_handler, на его место —
 # наш (nastia_handler.py): ролик кладётся в наше ведро по подписанным ссылкам из задачи,

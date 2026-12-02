@@ -24,13 +24,26 @@
 
 ❗️Ссылки и имена файлов — не в журнал (имя файла несёт префикс из ворклоу
 владельца): печатаем только тип, размер и номер.
+
+Время и паспорт (2 дек, этап 1 «видео на боевой»; как у фото-воркера). Пакет узлов
+(`nastia_video_nodes/timings_hook.py`) пишет в NASTIA_TIMINGS_FILE начало каждого узла,
+загрузки моделей в карту и события выполнения; обработчик обнуляет файл в начале задачи и
+кладёт строки в ответ `nastia_timings` + свои: секунды каждого узла с классом из графа задачи
+(`node_s`) и отправку ролика (`put`). `nastia_worker` — паспорт машины (карта, номер задачи
+процесса, репо моделей); задача №1 процесса ещё ждёт ComfyUI своим опросом и отдаёт фазы
+запуска `boot` (метки nastia_start.sh и прогрева RTX — секунды от старта контейнера). Только
+числа, номера узлов и классы — без текста узлов и имён файлов.
 """
 
 from __future__ import annotations
 
 import base64
+import json
 import os
+import re
+import subprocess
 import time
+from functools import lru_cache
 from typing import Any
 
 import comfy_stock_handler as stock
@@ -41,8 +54,21 @@ B64_MARK = "nastia-b64:"
 PUT_ATTEMPTS = 3
 PUT_PAUSES = (2.0, 6.0)
 PUT_TIMEOUT = (15, 900)  # соединение, чтение ответа (большой ролик на медленной линии)
+TIMINGS_FILE = os.environ.get("NASTIA_TIMINGS_FILE", "/tmp/nastia_timings.jsonl")
+BOOT_FILE = os.environ.get("NASTIA_BOOT_FILE", "/tmp/nastia_boot.txt")
+COMFY_HOST = os.environ.get("COMFY_HOST", "127.0.0.1:8188")
+COMFY_READY_WAIT_S = 180.0
+HANDLER_IMPORTED_AT = time.time()
+# Метки nastia_start.sh (как у фото) + прогрев RTX (rtx_warmup.py).
+BOOT_KEYS = ("start_sh", "comfy_launch", "handler_launch", "gpu_check_ok", "gpu_check_fail", "prefetch_done",
+             "rtx_warm", "rtx_warm_fail")
+# Конец узла — начало следующего или событие конца графа.
+END_EVENTS = ("execution_success", "execution_error", "execution_interrupted")
 
 _targets: list[dict[str, str]] = []
+_events: list[dict[str, Any]] = []
+_jobs = 0
+_boot: dict[str, Any] = {}
 
 
 def _clean_targets(raw: Any) -> list[dict[str, str]]:
@@ -68,6 +94,7 @@ def _take(ext: str) -> dict[str, str] | None:
 def _put(path: str, target: dict[str, str]) -> None:
     size = os.path.getsize(path)
     last: Exception | None = None
+    started = time.monotonic()
     for attempt in range(PUT_ATTEMPTS):
         try:
             with open(path, "rb") as body:
@@ -79,6 +106,8 @@ def _put(path: str, target: dict[str, str]) -> None:
                 )
             if answer.status_code in (200, 201, 204):
                 print(f"nastia-upload - {target['ext']} {size} Б положен (попытка {attempt + 1})")
+                _events.append({"kind": "put", "ext": target["ext"], "s": round(time.monotonic() - started, 3),
+                                "bytes": size, "attempts": attempt + 1})
                 return
             last = RuntimeError(f"хранилище ответило {answer.status_code}")
             if answer.status_code < 500 and answer.status_code != 429:
@@ -118,20 +147,179 @@ def _relabel(result: Any) -> Any:
     return result
 
 
+@lru_cache(maxsize=1)
+def _gpu_name() -> str:
+    """Имя карты по `nvidia-smi` — один раз на процесс; кусок MIG — с профилем (как у фото)."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True, timeout=10
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    lines = out.stdout.strip().splitlines() if out.returncode == 0 else []
+    if not lines:
+        return "unknown"
+    profile = _mig_profile()
+    return f"{lines[0].strip()} MIG {profile}" if profile else lines[0].strip()
+
+
+def _mig_profile() -> str | None:
+    try:
+        out = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = re.search(r"\bMIG\s+(\d+g\.\d+gb)\b", out.stdout or "") if out.returncode == 0 else None
+    return found.group(1) if found else None
+
+
+def _wait_comfy() -> float | None:
+    """Ждать, пока ComfyUI ответит (задача №1 после холодного старта); время готовности или None."""
+    deadline = time.monotonic() + COMFY_READY_WAIT_S
+    url = f"http://{COMFY_HOST}/"
+    while time.monotonic() < deadline:
+        try:
+            if requests.get(url, timeout=2).status_code == 200:
+                return time.time()
+        except requests.RequestException:
+            pass
+        time.sleep(0.05)
+    return None
+
+
+def _read_boot() -> dict[str, str]:
+    found: dict[str, str] = {}
+    try:
+        with open(BOOT_FILE, encoding="utf-8") as file:
+            for line in file:
+                key, sep, value = line.strip().partition("=")
+                if sep and key:
+                    found[key] = value
+    except OSError:
+        pass
+    return found
+
+
+def _num(value: Any) -> float | None:
+    try:
+        return float(str(value).replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+
+
+def _boot_passport(job_start: float, comfy_ready: float | None, job_done: float) -> dict[str, Any]:
+    """Фазы запуска в секундах от старта контейнера (t0; нет — от старта скрипта)."""
+    raw = _read_boot()
+    base = _num(raw.get("t0")) or _num(raw.get("start_sh")) or HANDLER_IMPORTED_AT
+    stamps = {key: _num(value) for key, value in raw.items() if key in BOOT_KEYS}
+    stamps.update({"handler_import": HANDLER_IMPORTED_AT, "job1_start": job_start,
+                   "comfy_ready": comfy_ready, "job1_done": job_done})
+    boot: dict[str, Any] = {key: round(value - base, 2) for key, value in stamps.items() if value is not None}
+    for key in ("prefetch_files", "prefetch_bytes"):
+        value = _num(raw.get(key))
+        if value is not None:
+            boot[key] = int(value)
+    if raw.get("prefetch") and _num(raw.get("prefetch")) is None:
+        boot["prefetch"] = raw["prefetch"]  # skip_memory / skip_empty
+    return boot
+
+
+def _passport() -> dict[str, Any]:
+    return {
+        "gpu": _gpu_name(),
+        "jobs": _jobs,
+        "models_repo": os.environ.get("NASTIA_MODELS_REPO", ""),
+        "comfy_args": os.environ.get("NASTIA_COMFY_ARGS", ""),
+        # копия: `_boot` обнуляется в начале следующей задачи, ответ этой задачи не должен пустеть
+        **({"boot": dict(_boot)} if _boot else {}),
+    }
+
+
+def _node_classes(job: dict) -> dict[str, str]:
+    """Номер узла → класс из графа задачи (до стокового обработчика; текст узлов не берём)."""
+    job_input = job.get("input")
+    workflow = job_input.get("workflow") if isinstance(job_input, dict) else None
+    if not isinstance(workflow, dict):
+        return {}
+    return {str(node): str(body.get("class_type") or "?") for node, body in workflow.items() if isinstance(body, dict)}
+
+
+def _node_seconds(rows: list[dict[str, Any]], classes: dict[str, str]) -> list[dict[str, Any]]:
+    """Секунды каждого узла: от его начала до начала следующего или конца графа."""
+    marks = sorted(
+        (row for row in rows
+         if isinstance(row.get("t"), int | float)
+         and (row.get("kind") == "node" or (row.get("kind") == "event" and row.get("event") in END_EVENTS))),
+        key=lambda row: row["t"],
+    )
+    found = []
+    for current, following in zip(marks, marks[1:], strict=False):
+        node = current.get("node") if current.get("kind") == "node" else None
+        if node is None:
+            continue
+        found.append({"kind": "node_s", "node": str(node), "class": classes.get(str(node), "?"),
+                      "s": round(following["t"] - current["t"], 3)})
+    return found
+
+
+def _reset_timings() -> None:
+    try:
+        os.remove(TIMINGS_FILE)
+    except OSError:
+        pass
+
+
+def _attach_timings(result: Any, classes: dict[str, str]) -> Any:
+    rows: list[dict[str, Any]] = []
+    try:
+        with open(TIMINGS_FILE, encoding="utf-8") as file:
+            for line in file:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+    except OSError:
+        pass
+    rows.extend(_node_seconds(rows, classes))
+    rows.extend(_events)
+    if isinstance(result, dict):
+        if rows:
+            result["nastia_timings"] = rows
+        result["nastia_worker"] = _passport()
+    return result
+
+
+def _run_stock(job: dict) -> Any:
+    """Стоковый обработчик; задача №1 процесса ещё и снимает фазы запуска (паспорт `boot`)."""
+    if _jobs != 1:
+        return stock.handler(job)
+    started = time.time()
+    ready = _wait_comfy()
+    result = stock.handler(job)
+    _boot.update(_boot_passport(started, ready, time.time()))
+    return result
+
+
 def handler(job: dict) -> Any:
-    global _targets
+    global _targets, _jobs
+    _jobs += 1
+    _events.clear()
+    _boot.clear()
+    _reset_timings()
+    classes = _node_classes(job)
     job_input = job.get("input")
     raw = job_input.pop("nastia_upload", None) if isinstance(job_input, dict) else None
     _targets = _clean_targets(raw)
     if not _targets:
-        return stock.handler(job)
+        return _attach_timings(_run_stock(job), classes)
     saved_bucket = os.environ.get("BUCKET_ENDPOINT_URL")
     saved_upload = stock.rp_upload
     os.environ["BUCKET_ENDPOINT_URL"] = "nastia-presigned"
     stock.rp_upload = _Uploader
     print(f"nastia-upload - ссылок на запись: {len(_targets)}")
     try:
-        return _relabel(stock.handler(job))
+        return _attach_timings(_relabel(_run_stock(job)), classes)
     finally:
         stock.rp_upload = saved_upload
         if saved_bucket is None:
