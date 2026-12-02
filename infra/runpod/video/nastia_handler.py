@@ -281,7 +281,10 @@ def _attach_timings(result: Any, classes: dict[str, str]) -> Any:
                     rows.append(row)
     except OSError:
         pass
-    rows.extend(_node_seconds(rows, classes))
+    # Сырые отметки начала узлов (`node`) в ответ не идут — только посчитанные секунды (`node_s`):
+    # бэкенд хранит не больше 64 строк (`gpu_budget.TIMINGS_MAX`), а у графа видео ~30 узлов.
+    seconds = _node_seconds(rows, classes)
+    rows = [row for row in rows if row.get("kind") != "node"] + seconds
     rows.extend(_events)
     if isinstance(result, dict):
         if rows:

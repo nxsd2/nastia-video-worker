@@ -54,6 +54,19 @@ RUN cd /comfyui \
          "transformers>=4.50.3,<5" "huggingface-hub<1.0" \
     && rm -rf /root/.cache/uv
 
+# PyTorch под CUDA 13 (3 дек, опыт на 5090): при torch CUDA < 13 ComfyUI v0.43 выключает CUDA-бэкенд
+# comfy_kitchen («need pytorch with cu130») — без оптимизированных ядер и без NVFP4. На машине опытов cu130:
+# эталон 97,5 → 93–95 с, NVFP4 4 шага — 77 с; RTX Video, RIFE, наши узлы работают. Нужен драйвер ≥ 580
+# (CUDA 13) — у эндпоинта allowedCudaVersions «13.0». TORCH_INDEX="" — оставить torch базового образа.
+ARG TORCH_INDEX=https://download.pytorch.org/whl/cu130
+ARG TORCH_VERSION=2.14.1
+RUN if [ -n "${TORCH_INDEX}" ]; then \
+      uv pip install --python /opt/venv/bin/python --index-url "${TORCH_INDEX}" \
+        "torch==${TORCH_VERSION}" torchvision torchaudio \
+      && rm -rf /root/.cache/uv; \
+    fi \
+    && /opt/venv/bin/python -c "import torch; print('torch', torch.__version__, 'cuda', torch.version.cuda)"
+
 # Пакеты узлов по коммитам.
 RUN set -eux; \
     fetch() { git init -q "$1"; git -C "$1" remote add origin "$2"; \
