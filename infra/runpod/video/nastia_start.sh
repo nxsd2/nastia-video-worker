@@ -137,16 +137,15 @@ first_cpus() {
   echo "$out"
 }
 CPU_PREFIX=""
-if [ "${NASTIA_CPU_LIMIT:-1}" != "0" ]; then
-  CPU_N=$(cpu_quota_n)
-  CPU_CORES=${NASTIA_NPROC:-$(nproc 2>/dev/null || echo 0)}
-  if [ -n "$CPU_N" ] && [ "$CPU_N" -lt "${CPU_CORES:-0}" ]; then
-    export OMP_NUM_THREADS=$CPU_N MKL_NUM_THREADS=$CPU_N OPENBLAS_NUM_THREADS=$CPU_N NUMEXPR_NUM_THREADS=$CPU_N
-    CPU_LIST=$(first_cpus "$CPU_N")
-    if [ -n "$CPU_LIST" ] && command -v taskset >/dev/null 2>&1; then CPU_PREFIX="taskset -c $CPU_LIST"; fi
-    mark cpu_limit "$CPU_N/$CPU_CORES"
-    echo "nastia-start: потоки процессора — $CPU_N из $CPU_CORES (квота контейнера)${CPU_PREFIX:+, ComfyUI на $CPU_N ядрах}"
-  fi
+CPU_N=$(cpu_quota_n)
+CPU_CORES=${NASTIA_NPROC:-$(nproc 2>/dev/null || echo 0)}
+mark cpu "${CPU_N:-max}/${CPU_CORES:-0}"  # всегда — в паспорт задачи №1 (видно, где ограничение было нужно)
+if [ "${NASTIA_CPU_LIMIT:-1}" != "0" ] && [ -n "$CPU_N" ] && [ "$CPU_N" -lt "${CPU_CORES:-0}" ]; then
+  export OMP_NUM_THREADS=$CPU_N MKL_NUM_THREADS=$CPU_N OPENBLAS_NUM_THREADS=$CPU_N NUMEXPR_NUM_THREADS=$CPU_N
+  CPU_LIST=$(first_cpus "$CPU_N")
+  if [ -n "$CPU_LIST" ] && command -v taskset >/dev/null 2>&1; then CPU_PREFIX="taskset -c $CPU_LIST"; fi
+  mark cpu_limit "$CPU_N/$CPU_CORES"
+  echo "nastia-start: потоки процессора — $CPU_N из $CPU_CORES (квота контейнера)${CPU_PREFIX:+, ComfyUI на $CPU_N ядрах}"
 fi
 
 echo "nastia-start: запуск ComfyUI"

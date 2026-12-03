@@ -220,6 +220,11 @@ def _boot_passport(job_start: float, comfy_ready: float | None, job_done: float)
             boot[key] = int(value)
     if raw.get("prefetch") and _num(raw.get("prefetch")) is None:
         boot["prefetch"] = raw["prefetch"]  # skip_memory / skip_empty
+    # Квота процессора и ограничение потоков (nastia_start.sh, 3 дек): «N/ядер» или «max/ядер» — текстом.
+    for key in ("cpu", "cpu_limit"):
+        value = (raw.get(key) or "").strip()
+        if re.fullmatch(r"(?:\d{1,4}|max)/\d{1,4}", value):
+            boot[key] = value
     return boot
 
 
