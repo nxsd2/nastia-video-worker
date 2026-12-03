@@ -69,6 +69,7 @@ _targets: list[dict[str, str]] = []
 _events: list[dict[str, Any]] = []
 _jobs = 0
 _boot: dict[str, Any] = {}
+_cpu_at_start: tuple[float, dict[str, float]] = (0.0, {})
 
 
 def _clean_targets(raw: Any) -> list[dict[str, str]]:
@@ -263,6 +264,56 @@ def _ram() -> dict[str, int | None]:
     return out
 
 
+def _cpu_counters() -> dict[str, float]:
+    """Счётчики процессора своей группы cgroup v2 (4 дек, v2.7; группу находит nastia_start.sh → NASTIA_CGROUP_DIR):
+    cpu.stat — работа и торможение квотой (мкс, отрезки), cpu.pressure — сколько процесс ЖДАЛ процессор (PSI `some`
+    и `full`, total, мкс). Хост 5090 serverless писал mp4 в 5–7 раз дольше обычного — так видно, квота это или соседи."""
+    base = os.environ.get("NASTIA_CGROUP_DIR", "/sys/fs/cgroup")
+    found: dict[str, float] = {}
+    try:
+        with open(os.path.join(base, "cpu.stat"), encoding="utf-8") as file:
+            for line in file:
+                key, _, value = line.partition(" ")
+                if key in ("usage_usec", "throttled_usec", "nr_periods", "nr_throttled") and value.strip().isdigit():
+                    found[key] = float(value)
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(base, "cpu.pressure"), encoding="utf-8") as file:
+            for line in file:
+                kind, _, rest = line.partition(" ")
+                total = re.search(r"\btotal=(\d+)", rest)
+                if kind in ("some", "full") and total:
+                    found[f"psi_{kind}_usec"] = float(total.group(1))
+    except OSError:
+        pass
+    return found
+
+
+def _cpu_job() -> dict[str, float | int]:
+    """Процессор за эту задачу: работа (`used_s`), торможение квотой (`throttled_s`, `throttled_pct` отрезков),
+    ожидание процессора (`wait_s` — PSI some, `stall_s` — full), длительность (`wall_s`), нагрузка хоста за минуту
+    (`load1`) и ядра. Только числа; нечего читать — только длительность, нагрузка и ядра."""
+    started, before = _cpu_at_start
+    after = _cpu_counters()
+    delta = {key: after[key] - before[key] for key in after if key in before and after[key] >= before[key]}
+    out: dict[str, float | int] = {}
+    for key, name in (("usage_usec", "used_s"), ("throttled_usec", "throttled_s"), ("psi_some_usec", "wait_s"),
+                      ("psi_full_usec", "stall_s")):
+        if key in delta:
+            out[name] = round(delta[key] / 1e6, 1)
+    if delta.get("nr_periods"):
+        out["throttled_pct"] = round(100 * delta.get("nr_throttled", 0.0) / delta["nr_periods"])
+    if started:
+        out["wall_s"] = round(time.time() - started, 1)
+    try:
+        out["load1"] = round(os.getloadavg()[0], 1)
+    except OSError:
+        pass
+    out["cores"] = os.cpu_count() or 0
+    return out
+
+
 def _passport() -> dict[str, Any]:
     return {
         "gpu": _gpu_name(),
@@ -270,6 +321,7 @@ def _passport() -> dict[str, Any]:
         "models_repo": os.environ.get("NASTIA_MODELS_REPO", ""),
         "comfy_args": os.environ.get("NASTIA_COMFY_ARGS", ""),
         **_ram(),
+        "cpu_job": _cpu_job(),
         # копия: `_boot` обнуляется в начале следующей задачи, ответ этой задачи не должен пустеть
         **({"boot": dict(_boot)} if _boot else {}),
     }
@@ -346,11 +398,12 @@ def _run_stock(job: dict) -> Any:
 
 
 def handler(job: dict) -> Any:
-    global _targets, _jobs
+    global _targets, _jobs, _cpu_at_start
     _jobs += 1
     _events.clear()
     _boot.clear()
     _reset_timings()
+    _cpu_at_start = (time.time(), _cpu_counters())
     classes = _node_classes(job)
     job_input = job.get("input")
     raw = job_input.pop("nastia_upload", None) if isinstance(job_input, dict) else None

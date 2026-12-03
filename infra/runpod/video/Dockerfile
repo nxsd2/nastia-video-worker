@@ -100,7 +100,11 @@ RUN uv pip install --python /opt/venv/bin/python \
     && rm -rf /root/.cache/uv
 
 COPY nastia_video_nodes/ /comfyui/custom_nodes/nastia_video_nodes/
-COPY worker_start.sh nastia_start.sh rtx_warmup.py build_check.sh /nastia/
+COPY worker_start.sh nastia_start.sh rtx_warmup.py build_check.sh patch_encode_threads.py /nastia/
+# Потоки кодировщика mp4 (4 дек, v2.7): x264 по умолчанию берёт потоки по числу ядер хоста (до 128) — на занятом
+# хосте запись ролика 5 с шла 38–41 с вместо 4–8. Число потоков — из NASTIA_ENCODE_THREADS (ставит nastia_start.sh);
+# место правки не нашлось — сборка падает.
+RUN /opt/venv/bin/python /nastia/patch_encode_threads.py /comfyui
 # Быстрый старт (2 дек, как у фото с 1 дек — файл байт в байт): свой старт вместо стокового
 # /start.sh (проверка карты параллельно с ComfyUI, префетч моделей, метки фаз); режим
 # ComfyUI-Manager «offline» — один раз здесь, а не на каждом холодном старте (оплачиваемом).

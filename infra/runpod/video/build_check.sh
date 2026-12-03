@@ -31,6 +31,10 @@ for f in timings.py timings_hook.py svi.py; do
   [ -s "/comfyui/custom_nodes/nastia_video_nodes/$f" ] || { echo "build_check: нет nastia_video_nodes/$f"; failed=1; }
 done
 grep -q nastia_timings /handler.py || { echo "build_check: обработчик без времени (nastia_timings)"; failed=1; }
+# v2.7 (4 дек): потоки кодировщика mp4 — из NASTIA_ENCODE_THREADS; счётчики процессора — в паспорте задачи.
+grep -q NASTIA_ENCODE_THREADS /comfyui/comfy_api/latest/_input_impl/video_types.py \
+  || { echo "build_check: ComfyUI без потоков кодировщика (patch_encode_threads.py)"; failed=1; }
+grep -q _cpu_job /handler.py || { echo "build_check: обработчик без счётчиков процессора (cpu_job)"; failed=1; }
 if [ $failed -ne 0 ]; then
   grep -iE "error|traceback|cannot import|No module" "$log" | head -40
   exit 1
