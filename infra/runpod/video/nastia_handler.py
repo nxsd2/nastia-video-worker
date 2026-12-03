@@ -223,12 +223,36 @@ def _boot_passport(job_start: float, comfy_ready: float | None, job_done: float)
     return boot
 
 
+def _ram() -> dict[str, int | None]:
+    """Предел ОЗУ контейнера (cgroup v2 `memory.max`) и «живая» память (`anon` из `memory.stat`), МБ; нет — None.
+    3 дек (опыты E3b/E3c): ролики 15 с падали от предела ОЗУ контейнера, а не карты — видно в каждом ответе."""
+    base = os.environ.get("NASTIA_CGROUP_DIR", "/sys/fs/cgroup")
+    limit = anon = None
+    try:
+        with open(os.path.join(base, "memory.max"), encoding="utf-8") as file:
+            raw = file.read().strip()
+        limit = int(raw) // (1 << 20) if raw.isdigit() else None
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(base, "memory.stat"), encoding="utf-8") as file:
+            for line in file:
+                key, _, value = line.partition(" ")
+                if key == "anon" and value.strip().isdigit():
+                    anon = int(value) // (1 << 20)
+                    break
+    except OSError:
+        pass
+    return {"ram_limit_mb": limit, "ram_anon_mb": anon}
+
+
 def _passport() -> dict[str, Any]:
     return {
         "gpu": _gpu_name(),
         "jobs": _jobs,
         "models_repo": os.environ.get("NASTIA_MODELS_REPO", ""),
         "comfy_args": os.environ.get("NASTIA_COMFY_ARGS", ""),
+        **_ram(),
         # копия: `_boot` обнуляется в начале следующей задачи, ответ этой задачи не должен пустеть
         **({"boot": dict(_boot)} if _boot else {}),
     }
