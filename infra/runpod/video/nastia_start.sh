@@ -99,11 +99,61 @@ print('OK:', torch.cuda.get_device_name(0))
 "
 }
 
+# Потоки процессора по квоте контейнера (3 дек, замер видео F1). Хост RunPod видит все свои ядра (120), а контейнеру
+# дана квота (12,75 CPU): torch и x264 запускали 120 потоков → ядро Linux тормозило процесс в 65 % отрезков, запись
+# mp4 шла 53 с вместо 6–8, RIFE 33 с вместо 2–3 (ролик 5 с — 139 с вместо 47). Квота — cgroup v2 cpu.max или v1
+# cfs_quota_us/cfs_period_us; N = квота вниз (не меньше 1). Если N меньше числа ядер — OMP/MKL/OPENBLAS/NUMEXPR = N и
+# ComfyUI под taskset на первых N РАЗРЕШЁННЫХ контейнеру ядрах (Cpus_allowed_list, не «с нулевого»); taskset нет —
+# только переменные. Нет квоты или она не меньше ядер — ничего не меняется. NASTIA_CPU_LIMIT=0 — выключить.
+cpu_quota_n() {
+  local q="" p="" f=${NASTIA_CPU_MAX:-/sys/fs/cgroup/cpu.max} n
+  if [ -r "$f" ]; then
+    read -r q p < "$f"
+  else
+    q=$(cat "${NASTIA_CFS_QUOTA:-/sys/fs/cgroup/cpu/cpu.cfs_quota_us}" 2>/dev/null)
+    p=$(cat "${NASTIA_CFS_PERIOD:-/sys/fs/cgroup/cpu/cpu.cfs_period_us}" 2>/dev/null)
+  fi
+  case "$q" in ''|*[!0-9]*) return ;; esac
+  case "$p" in ''|0|*[!0-9]*) return ;; esac
+  n=$((q / p))
+  [ "$n" -lt 1 ] && n=1
+  echo "$n"
+}
+first_cpus() {
+  local want=$1 list part a b i n=0 out=""
+  list=$(awk '/^Cpus_allowed_list:/ {print $2}' "${NASTIA_PROC_STATUS:-/proc/self/status}" 2>/dev/null)
+  [ -n "$list" ] || return
+  local IFS=,
+  for part in $list; do
+    case "$part" in *-*) a=${part%-*}; b=${part#*-} ;; *) a=$part; b=$part ;; esac
+    i=$a
+    while [ "$i" -le "$b" ] && [ "$n" -lt "$want" ]; do
+      out="${out:+$out,}$i"
+      n=$((n + 1))
+      i=$((i + 1))
+    done
+    [ "$n" -ge "$want" ] && break
+  done
+  echo "$out"
+}
+CPU_PREFIX=""
+if [ "${NASTIA_CPU_LIMIT:-1}" != "0" ]; then
+  CPU_N=$(cpu_quota_n)
+  CPU_CORES=${NASTIA_NPROC:-$(nproc 2>/dev/null || echo 0)}
+  if [ -n "$CPU_N" ] && [ "$CPU_N" -lt "${CPU_CORES:-0}" ]; then
+    export OMP_NUM_THREADS=$CPU_N MKL_NUM_THREADS=$CPU_N OPENBLAS_NUM_THREADS=$CPU_N NUMEXPR_NUM_THREADS=$CPU_N
+    CPU_LIST=$(first_cpus "$CPU_N")
+    if [ -n "$CPU_LIST" ] && command -v taskset >/dev/null 2>&1; then CPU_PREFIX="taskset -c $CPU_LIST"; fi
+    mark cpu_limit "$CPU_N/$CPU_CORES"
+    echo "nastia-start: потоки процессора — $CPU_N из $CPU_CORES (квота контейнера)${CPU_PREFIX:+, ComfyUI на $CPU_N ядрах}"
+  fi
+fi
+
 echo "nastia-start: запуск ComfyUI"
 : "${COMFY_LOG_LEVEL:=DEBUG}"
-# Флаги шаблона (NASTIA_COMFY_ARGS) делятся на слова, как в стоке.
+# Флаги шаблона (NASTIA_COMFY_ARGS) делятся на слова, как в стоке; CPU_PREFIX — taskset или пусто.
 # shellcheck disable=SC2086
-"$PY" -u "$COMFY_MAIN" --disable-auto-launch --disable-metadata --verbose "${COMFY_LOG_LEVEL}" --log-stdout ${NASTIA_COMFY_ARGS:-} &
+$CPU_PREFIX "$PY" -u "$COMFY_MAIN" --disable-auto-launch --disable-metadata --verbose "${COMFY_LOG_LEVEL}" --log-stdout ${NASTIA_COMFY_ARGS:-} &
 COMFY_PID=$!
 echo "$COMFY_PID" > "$PID_FILE"
 mark comfy_launch "$(now)"
