@@ -26,7 +26,8 @@ done
 [ -d /comfyui/custom_nodes/Nvidia_RTX_Nodes_ComfyUI ] || { echo "build_check: нет узлов RTX"; failed=1; }
 # Этап 1 «видео на боевой» (2 дек): быстрый старт и время по узлам.
 [ -x /nastia/nastia_start.sh ] || { echo "build_check: нет быстрого старта /nastia/nastia_start.sh"; failed=1; }
-for f in timings.py timings_hook.py; do
+# Длинные ролики кусками SVI 2.0 Pro (3 дек): узел условия NastiaSVIProCond.
+for f in timings.py timings_hook.py svi.py; do
   [ -s "/comfyui/custom_nodes/nastia_video_nodes/$f" ] || { echo "build_check: нет nastia_video_nodes/$f"; failed=1; }
 done
 grep -q nastia_timings /handler.py || { echo "build_check: обработчик без времени (nastia_timings)"; failed=1; }
