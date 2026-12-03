@@ -224,26 +224,38 @@ def _boot_passport(job_start: float, comfy_ready: float | None, job_done: float)
 
 
 def _ram() -> dict[str, int | None]:
-    """Предел ОЗУ контейнера (cgroup v2 `memory.max`) и «живая» память (`anon` из `memory.stat`), МБ; нет — None.
-    3 дек (опыты E3b/E3c): ролики 15 с падали от предела ОЗУ контейнера, а не карты — видно в каждом ответе."""
-    base = os.environ.get("NASTIA_CGROUP_DIR", "/sys/fs/cgroup")
-    limit = anon = None
+    """ОЗУ контейнера, МБ (3 дек, опыты E3b/E3c: ролики 15 с падали от предела ОЗУ контейнера, а не карты).
+    Сначала — ComfyUI v0.43 `/system_stats` (`ram_total` / `ram_free`: сам находит cgroup v1/v2 по /proc/self/cgroup;
+    на машинах serverless корневые файлы cgroup v2 не читаются); не ответил — файлы cgroup v2 (`memory.max`).
+    `ram_anon_mb` — «живая» память (`anon` из memory.stat cgroup v2), где читается. Нет — None."""
+    out: dict[str, int | None] = {"ram_limit_mb": None, "ram_free_mb": None, "ram_anon_mb": None}
     try:
-        with open(os.path.join(base, "memory.max"), encoding="utf-8") as file:
-            raw = file.read().strip()
-        limit = int(raw) // (1 << 20) if raw.isdigit() else None
-    except OSError:
+        reply = requests.get(os.environ.get("NASTIA_COMFY_STATS", "http://127.0.0.1:8188/system_stats"), timeout=3)
+        system = reply.json().get("system") or {}
+        for key, name in (("ram_total", "ram_limit_mb"), ("ram_free", "ram_free_mb")):
+            value = system.get(key)
+            if isinstance(value, int | float) and not isinstance(value, bool) and value >= 0:
+                out[name] = int(value) // (1 << 20)
+    except Exception:  # noqa: BLE001 — паспорт не роняет ответ задачи
         pass
+    base = os.environ.get("NASTIA_CGROUP_DIR", "/sys/fs/cgroup")
+    if out["ram_limit_mb"] is None:
+        try:
+            with open(os.path.join(base, "memory.max"), encoding="utf-8") as file:
+                raw = file.read().strip()
+            out["ram_limit_mb"] = int(raw) // (1 << 20) if raw.isdigit() else None
+        except OSError:
+            pass
     try:
         with open(os.path.join(base, "memory.stat"), encoding="utf-8") as file:
             for line in file:
                 key, _, value = line.partition(" ")
                 if key == "anon" and value.strip().isdigit():
-                    anon = int(value) // (1 << 20)
+                    out["ram_anon_mb"] = int(value) // (1 << 20)
                     break
     except OSError:
         pass
-    return {"ram_limit_mb": limit, "ram_anon_mb": anon}
+    return out
 
 
 def _passport() -> dict[str, Any]:
